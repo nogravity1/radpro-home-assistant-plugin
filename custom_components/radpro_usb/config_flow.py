@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
@@ -46,27 +47,47 @@ def _is_radpro_port(port) -> bool:
     Returns:
         True when VID/PID or descriptors match Rad Pro patterns.
     """
-    # Prefer VID/PID allowlist to avoid false positives.
     if port.vid is not None and port.pid is not None:
         if (port.vid, port.pid) in RADPRO_VIDPID:
             return True
-    # Fallback to product/description heuristics for adapters without VID/PID.
+
     text = " ".join(
         item for item in (port.product, port.description, port.manufacturer) if item
     ).lower()
     return "rad pro" in text or "radpro" in text
 
 
-def _port_label(port) -> str:
+def _resolve_by_id(device_path: str) -> str:
+    """Resolve a tty device path to a stable /dev/serial/by-id path when possible."""
+    by_id_dir = Path("/dev/serial/by-id")
+    if not by_id_dir.exists():
+        return device_path
+
+    try:
+        target = Path(device_path).resolve()
+    except OSError:
+        return device_path
+
+    for candidate in sorted(by_id_dir.iterdir()):
+        try:
+            if candidate.resolve() == target:
+                return str(candidate)
+        except OSError:
+            continue
+
+    return device_path
+
+
+def _port_label(port, device_path: str) -> str:
     """Build a user-friendly label for a serial port.
 
     Args:
         port: pyserial ListPortInfo-like object.
+        device_path: Stored path, preferably /dev/serial/by-id.
 
     Returns:
         A label including device path and identifying details.
     """
-    # Prefer product name, then description, then manufacturer.
     details: list[str] = []
     if port.product:
         details.append(port.product)
@@ -74,12 +95,13 @@ def _port_label(port) -> str:
         details.append(port.description)
     elif port.manufacturer:
         details.append(port.manufacturer)
-    # Append VID/PID for quick identification in UI.
+
     if port.vid is not None and port.pid is not None:
         details.append(f"{port.vid:04x}:{port.pid:04x}")
+
     if details:
-        return f"{port.device} ({', '.join(details)})"
-    return port.device
+        return f"{device_path} ({', '.join(details)})"
+    return device_path
 
 
 def _list_radpro_ports() -> list[_DetectedPort]:
@@ -90,16 +112,28 @@ def _list_radpro_ports() -> list[_DetectedPort]:
     """
     if list_ports is None:
         return []
+
     ports: list[_DetectedPort] = []
     seen: set[str] = set()
+
     for port in list_ports.comports():
         if not _is_radpro_port(port):
             continue
-        if not port.device or port.device in seen:
+        if not port.device:
             continue
-        # Deduplicate by device path to avoid duplicate entries.
-        seen.add(port.device)
-        ports.append(_DetectedPort(device=port.device, label=_port_label(port)))
+
+        stable_path = _resolve_by_id(port.device)
+        if stable_path in seen:
+            continue
+
+        seen.add(stable_path)
+        ports.append(
+            _DetectedPort(
+                device=stable_path,
+                label=_port_label(port, stable_path),
+            )
+        )
+
     return sorted(ports, key=lambda item: item.device)
 
 
@@ -131,7 +165,7 @@ def _timeout_field():
                     unit_of_measurement="s",
                 )
             )
-    # Fallback for older Home Assistant versions without NumberSelector.
+
     return vol.Coerce(float)
 
 
@@ -179,6 +213,7 @@ class RadProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
         else:
             port_selector = str
+
         timeout_selector = _timeout_field()
 
         data_schema = vol.Schema(
