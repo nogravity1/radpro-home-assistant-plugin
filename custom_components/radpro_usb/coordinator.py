@@ -57,6 +57,8 @@ class RadProCoordinator(DataUpdateCoordinator[RadProData]):
         self._last_pulse_timestamp: float | None = None
         self._last_cps: float | None = None
         self._last_cpm: float | None = None
+        self._poll_degraded = False
+        self._device_available: bool | None = None
         super().__init__(
             hass,
             _LOGGER,
@@ -78,7 +80,14 @@ class RadProCoordinator(DataUpdateCoordinator[RadProData]):
         try:
             values = await self.hass.async_add_executor_job(self._poll_device)
         except RadProError as err:
+            if self._device_available is not False:
+                _LOGGER.info("Rad Pro on %s became unavailable: %s", self._device.port, err)
+            self._device_available = False
             raise UpdateFailed(str(err)) from err
+
+        if self._device_available is not True:
+            _LOGGER.info("Rad Pro on %s is available again", self._device.port)
+        self._device_available = True
         return RadProData(values=values)
 
     def _poll_device(self) -> dict[str, float | int | str | bool | datetime]:
@@ -88,43 +97,67 @@ class RadProCoordinator(DataUpdateCoordinator[RadProData]):
             A dict of Home Assistant-friendly keys and values.
         """
         values: dict[str, float | int | str | bool | datetime] = {}
+        failed_poll_commands: list[str] = []
+
         for command in self._poll_commands:
             try:
                 response = self._device.query(f"GET {command}")
                 raw = response.raw
                 cleaned = _clean_response(raw)
+
                 if command == "deviceId":
-                    # deviceId payload packs model/firmware/locale/deviceId.
-                    values.update(_parse_device_id(cleaned))
+                    parsed = _parse_device_id(cleaned)
+                    if parsed:
+                        values.update(parsed)
                     continue
+
                 if command == "deviceTimeZone":
                     parsed_zone = _parse_device_timezone(cleaned)
                     if parsed_zone:
                         values["deviceTimeZone"] = parsed_zone
                     continue
+
                 if command == "deviceTime":
                     parsed = _parse_device_time(cleaned, response.value)
                     if parsed is not None:
                         values["deviceTime"] = parsed
                     continue
+
                 if command == "devicePower":
                     parsed = _parse_device_power(cleaned, response.value)
                     if parsed is not None:
                         values["devicePower"] = parsed
                     continue
 
-                # Map raw command names to the keys used for sensors.
                 key = COMMAND_KEY_MAP.get(command, command)
                 value: Any = response.value
                 if isinstance(value, str) and cleaned:
                     value = cleaned
                 values[key] = value
-            except RadProError as err:
-                _LOGGER.debug("Rad Pro command %s failed: %s", command, err)
+            except RadProError:
+                failed_poll_commands.append(command)
+
+        if failed_poll_commands:
+            failed = ", ".join(failed_poll_commands)
+            if not self._poll_degraded:
+                _LOGGER.info(
+                    "Rad Pro polling degraded on %s; failed live commands: %s",
+                    self._device.port,
+                    failed,
+                )
+                self._poll_degraded = True
+            raise RadProError(
+                f"Failed live poll commands on {self._device.port}: {failed}"
+            )
+
+        if self._poll_degraded:
+            _LOGGER.info("Rad Pro polling recovered on %s", self._device.port)
+            self._poll_degraded = False
 
         for command in self._static_commands:
             if command in self._static_completed:
                 continue
+
             try:
                 response = self._device.query(f"GET {command}")
                 raw = response.raw
@@ -163,15 +196,13 @@ class RadProCoordinator(DataUpdateCoordinator[RadProData]):
                 if success:
                     self._static_completed.add(command)
             except RadProError as err:
-                _LOGGER.debug("Rad Pro command %s failed: %s", command, err)
+                _LOGGER.debug("Rad Pro static command %s failed: %s", command, err)
 
-        # Keep the last known static values to avoid flapping to unavailable.
         if self.data:
             for key, value in self.data.values.items():
                 if key in STATIC_VALUE_KEYS and key not in values:
                     values[key] = value
 
-        # Mirror bridge behavior for computed metrics.
         _update_battery_percent(values)
         _update_dose_rate(values)
         if self._enable_derived:
@@ -186,34 +217,37 @@ class RadProCoordinator(DataUpdateCoordinator[RadProData]):
         Args:
             values: Current values dict (mutated in place).
         """
-        # Preserve the last computed values to avoid flapping to 0.0 between pulses.
         if self._last_cps is not None and self._last_cpm is not None:
             values[DERIVED_CPS_KEY] = self._last_cps
             values[DERIVED_CPM_KEY] = self._last_cpm
+
         pulse = values.get("tubePulseCount")
         if not isinstance(pulse, (int, float)):
             return
+
         now = time.monotonic()
         if self._last_pulse_count is None or self._last_pulse_timestamp is None:
             self._last_pulse_count = int(pulse)
             self._last_pulse_timestamp = now
             return
+
         delta_count = int(pulse) - self._last_pulse_count
         if delta_count < 0:
-            # Counter reset or rollover; reset baseline without changing displayed values.
             self._last_pulse_count = int(pulse)
             self._last_pulse_timestamp = now
             return
+
         if delta_count == 0:
-            # No new pulses; keep prior derived values.
             return
+
         delta_time = now - self._last_pulse_timestamp
         if delta_time <= 0:
             return
+
         cps = delta_count / delta_time
-        # Round to limit excessive decimals in the UI.
         cps = round(cps, 3)
         cpm = round(cps * 60, 2)
+
         values[DERIVED_CPS_KEY] = cps
         values[DERIVED_CPM_KEY] = cpm
         self._last_cps = cps
@@ -252,11 +286,13 @@ def _parse_device_id(payload: str) -> dict[str, str]:
     """
     if not payload:
         return {}
+
     parts = [part.strip() for part in payload.split(";")]
     result: dict[str, str] = {}
-    if parts:
-        if len(parts[0]):
-            result["deviceModel"] = parts[0]
+
+    if parts and len(parts[0]):
+        result["deviceModel"] = parts[0]
+
     if len(parts) >= 3:
         firmware_locale = parts[1]
         if firmware_locale:
@@ -270,6 +306,7 @@ def _parse_device_id(payload: str) -> dict[str, str]:
                     result["deviceLocale"] = locale
             else:
                 result["deviceFirmware"] = firmware_locale
+
     device_id = ""
     if len(parts) >= 3:
         device_id = parts[2]
@@ -277,8 +314,10 @@ def _parse_device_id(payload: str) -> dict[str, str]:
         device_id = parts[1]
     elif len(parts) == 1:
         device_id = parts[0]
+
     if device_id:
         result["deviceId"] = device_id
+
     return result
 
 
@@ -300,9 +339,10 @@ def _parse_device_time(payload: str, fallback: Any) -> datetime | None:
             value = int(float(payload))
         except (TypeError, ValueError):
             return None
+
     if value <= 0:
         return None
-    # Device reports epoch seconds; expose as UTC timestamp.
+
     return datetime.fromtimestamp(value, tz=timezone.utc)
 
 
@@ -318,6 +358,7 @@ def _parse_device_power(payload: str, fallback: Any) -> bool | None:
     """
     if isinstance(fallback, (int, float)):
         return bool(int(fallback))
+
     upper = payload.strip().upper()
     if upper in {"1", "ON", "TRUE"}:
         return True
@@ -338,15 +379,16 @@ def _parse_device_timezone(payload: str) -> str | None:
     """
     if not payload:
         return None
+
     trimmed = payload.strip()
     if not trimmed:
         return None
+
     try:
         offset = float(trimmed)
     except ValueError:
-        # Keep named or already-formatted time zones intact.
         return trimmed
-    # Convert numeric offsets into an explicit UTC±HH:MM string.
+
     sign = "+" if offset >= 0 else "-"
     abs_offset = abs(offset)
     hours = int(abs_offset)
@@ -354,6 +396,7 @@ def _parse_device_timezone(payload: str) -> str | None:
     if minutes == 60:
         hours += 1
         minutes = 0
+
     return f"UTC{sign}{hours:02d}:{minutes:02d}"
 
 
@@ -368,12 +411,13 @@ def _update_battery_percent(
     voltage = values.get("deviceBatteryVoltage")
     if not isinstance(voltage, (int, float)):
         return
-    # Use the same 3.0V-4.2V normalization as the bridge firmware.
+
     percent = (float(voltage) - 3.0) * (100.0 / (4.2 - 3.0))
     if percent < 0.0:
         percent = 0.0
     if percent > 100.0:
         percent = 100.0
+
     values["deviceBatteryPercent"] = int(percent + 0.5)
 
 
@@ -389,6 +433,6 @@ def _update_dose_rate(values: dict[str, float | int | str | bool | datetime]) ->
         return
     if not isinstance(sensitivity, (int, float)) or sensitivity <= 0:
         return
-    # Dose rate is tube rate divided by sensitivity (from bridge behavior).
+
     dose = float(rate) / float(sensitivity)
     values["tubeDoseRate"] = round(dose, 5)
