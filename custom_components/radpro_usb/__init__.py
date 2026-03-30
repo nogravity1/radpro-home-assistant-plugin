@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
@@ -11,17 +13,41 @@ from .const import (
     CONF_PORT,
     CONF_SCAN_INTERVAL,
     CONF_TIMEOUT,
-    DEFAULT_POLL_COMMANDS,
-    DEFAULT_STATIC_COMMANDS,
-    DEFAULT_SENSOR_KEYS,
     DEFAULT_ENABLE_DERIVED,
+    DEFAULT_POLL_COMMANDS,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_SENSOR_KEYS,
+    DEFAULT_STATIC_COMMANDS,
     DOMAIN,
 )
 from .coordinator import RadProCoordinator
 from .radpro_serial import RadProSerial
 
 PLATFORMS: list[str] = ["sensor", "binary_sensor"]
+
+
+def _resolve_by_id(device_path: str) -> str:
+    """Resolve a tty device path to a stable /dev/serial/by-id path when possible."""
+    if device_path.startswith("/dev/serial/by-id/"):
+        return device_path
+
+    by_id_dir = Path("/dev/serial/by-id")
+    if not by_id_dir.exists():
+        return device_path
+
+    try:
+        target = Path(device_path).resolve()
+    except OSError:
+        return device_path
+
+    for candidate in sorted(by_id_dir.iterdir()):
+        try:
+            if candidate.resolve() == target:
+                return str(candidate)
+        except OSError:
+            continue
+
+    return device_path
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -34,21 +60,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     Returns:
         True when setup succeeds.
     """
+    resolved_port = await hass.async_add_executor_job(_resolve_by_id, entry.data[CONF_PORT])
+
+    if resolved_port != entry.data[CONF_PORT]:
+        hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_PORT: resolved_port},
+        )
+
     data = {
         CONF_BAUDRATE: entry.data[CONF_BAUDRATE],
         CONF_TIMEOUT: entry.data[CONF_TIMEOUT],
         CONF_SCAN_INTERVAL: entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
         CONF_ENABLE_DERIVED: entry.options.get(
-        CONF_ENABLE_DERIVED, DEFAULT_ENABLE_DERIVED
-    ),
-        # Keep command and sensor sets aligned with the bridge MQTT payloads.
+            CONF_ENABLE_DERIVED, DEFAULT_ENABLE_DERIVED
+        ),
         "poll_commands": DEFAULT_POLL_COMMANDS,
         "static_commands": DEFAULT_STATIC_COMMANDS,
         "sensor_keys": DEFAULT_SENSOR_KEYS,
     }
 
     device = RadProSerial(
-        port=entry.data[CONF_PORT],
+        port=resolved_port,
         baudrate=entry.data[CONF_BAUDRATE],
         timeout=entry.data[CONF_TIMEOUT],
     )
