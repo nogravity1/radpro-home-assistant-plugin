@@ -19,12 +19,14 @@ from .const import (
     DERIVED_CPS_KEY,
     DEFAULT_DISABLED_KEYS,
     DOMAIN,
+    FORCE_UPDATE_KEYS,
     KNOWN_COMMANDS,
     SENSOR_TRANSLATION_KEYS,
     CommandInfo,
 )
 from .coordinator import RadProCoordinator
 
+PARALLEL_UPDATES = 0
 
 _CAMEL_RE = re.compile(r"([a-z])([A-Z])")
 
@@ -224,6 +226,8 @@ class RadProSensor(CoordinatorEntity[RadProCoordinator], SensorEntity):
             self._attr_entity_category = EntityCategory(self._info.entity_category)
         if self._key in DEFAULT_DISABLED_KEYS:
             self._attr_entity_registry_enabled_default = False
+        if self._key in FORCE_UPDATE_KEYS:
+            self._attr_force_update = True
         if meta.suggested_precision is not None:
             self._attr_suggested_display_precision = meta.suggested_precision
         self._attr_device_info = DeviceInfo(
@@ -242,7 +246,7 @@ class RadProSensor(CoordinatorEntity[RadProCoordinator], SensorEntity):
     @property
     def available(self) -> bool:
         """Return True when coordinator data contains this key."""
-        if not self.coordinator.data:
+        if not self.coordinator.last_update_success or not self.coordinator.data:
             return False
         return self._key in self.coordinator.data.values
 

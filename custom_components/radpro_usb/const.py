@@ -37,6 +37,18 @@ DEFAULT_STATIC_COMMANDS: Final = [
 ]
 DEFAULT_COMMANDS: Final = DEFAULT_POLL_COMMANDS + DEFAULT_STATIC_COMMANDS
 
+# Sensors that should emit a state update on every successful poll so the UI
+# reflects the live 5-second sampling cadence even when the sampled value is
+# unchanged.
+FORCE_UPDATE_KEYS: Final = {
+    "deviceBatteryVoltage",
+    "tubePulseCount",
+    "tubeRate",
+    "tubeDoseRate",
+    "derived_cps",
+    "derived_cpm",
+}
+
 # Map raw command names to the keys exposed as HA sensors.
 COMMAND_KEY_MAP: Final = {
     "deviceId": "deviceId",
@@ -299,7 +311,6 @@ KNOWN_COMMANDS: Final = {
         value_type=float,
     ),
 }
-
 
 KNOWN_BINARY_SENSORS: Final = {
     "devicePower": CommandInfo(
